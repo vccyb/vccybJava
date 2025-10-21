@@ -6,10 +6,9 @@ import org.springframework.stereotype.Service;
 
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.MalformedURLException;
 import java.net.URL;
-import java.nio.channels.Channels;
-import java.nio.channels.ReadableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -17,8 +16,12 @@ import java.nio.file.Paths;
 @Service
 public class FileService {
 
+    // 没加buffer
     // https://github.com/benbalter/gman/archive/refs/heads/master.zip . 377KB 2.5S
     // https://archive.apache.org/dist/tomcat/tomcat-9/v9.0.82/bin/apache-tomcat-9.0.82.zip 11.7Mb 141S
+
+    // 加了buffer
+    // https://archive.apache.org/dist/tomcat/tomcat-9/v9.0.82/bin/apache-tomcat-9.0.82.zip 11.7Mb 59S
 
 
     @Value("${file.download.path}")
@@ -56,9 +59,15 @@ public class FileService {
 
             // 下载文件
             URL url = new URL(fileUrl);
-            try (ReadableByteChannel rbc = Channels.newChannel(url.openStream());
+            try (InputStream inputStream = url.openStream();
                  FileOutputStream fos = new FileOutputStream(targetPath.toFile())) {
-                fos.getChannel().transferFrom(rbc, 0, Long.MAX_VALUE);
+                // 缓存
+                int bufferSize = 1024 * 1024;
+                byte[] buffer = new byte[bufferSize];
+                int bytesRead;
+                while ((bytesRead = inputStream.read(buffer)) != -1) {
+                    fos.write(buffer, 0, bytesRead);
+                }
             }
 
             long endTime = System.currentTimeMillis();
