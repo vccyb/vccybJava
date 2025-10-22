@@ -1,6 +1,6 @@
 package com.example.vccyb;
 
-import com.example.vccyb.Model.Person;
+import com.example.vccyb.model.Person;
 import lombok.val;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;

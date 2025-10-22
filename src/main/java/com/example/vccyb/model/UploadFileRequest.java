@@ -1,4 +1,4 @@
-package com.example.vccyb.Model;
+package com.example.vccyb.model;
 
 
 import lombok.Data;
