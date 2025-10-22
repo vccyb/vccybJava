@@ -3,6 +3,8 @@ package com.example.vccyb.service;
 import com.example.vccyb.model.DownloadTask;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.retry.annotation.Backoff;
+import org.springframework.retry.annotation.Retryable;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
@@ -19,6 +21,7 @@ import java.time.LocalDateTime;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 @Slf4j
 @Service
@@ -29,6 +32,12 @@ public class FileService {
     
     // 存储下载任务状态
     private final Map<String, DownloadTask> downloadTasks = new ConcurrentHashMap<>();
+    
+    // 可自定义的持久化函数，默认为日志打印
+    private Consumer<DownloadTask> persistTaskFunction = task -> {
+        log.info("模拟持久化任务状态到数据库: taskId={}, status={}, retryCount={}", 
+            task.getId(), task.getStatus(), task.getRetryCount());
+    };
 
     public void addTask(String taskId, String fileUrl) {
         DownloadTask task = new DownloadTask(taskId, fileUrl);
@@ -38,13 +47,49 @@ public class FileService {
     public DownloadTask getDownloadTask(String taskId) {
         return downloadTasks.get(taskId);
     }
+    
+    /**
+     * 设置自定义的持久化函数
+     * @param persistTaskFunction 接收DownloadTask参数的函数
+     */
+    public void setPersistTaskFunction(Consumer<DownloadTask> persistTaskFunction) {
+        this.persistTaskFunction = persistTaskFunction;
+    }
+    
+    /**
+     * 持久化任务状态
+     * @param task 任务对象
+     */
+    private void persistTask(DownloadTask task) {
+        try {
+            persistTaskFunction.accept(task);
+        } catch (Exception e) {
+            log.error("持久化任务状态失败: taskId={}, error={}", task.getId(), e.getMessage());
+        }
+    }
 
     @Async
-    public CompletableFuture<Void> downloadAndSaveAsync(String fileUrl, String version, String taskId) {
+    @Retryable(
+            retryFor = {IOException.class},
+            noRetryFor = {MalformedURLException.class},
+            maxAttempts = 3,
+            backoff = @Backoff(delay = 1000, multiplier = 2)
+    )
+    public CompletableFuture<Void> downloadAndSaveAsync(String fileUrl, String version, String taskId) throws IOException {
         DownloadTask task = downloadTasks.get(taskId);
-        log.info("开始异步下载文件: {}", fileUrl);
+        
+        // 更新重试计数
+        int currentRetry = task.getRetryCount();
+        task.setRetryCount(currentRetry + 1);
+        
+        log.info("开始异步下载文件: {} (第{}次尝试)", fileUrl, currentRetry + 1);
         log.info("保存到版本目录: {}", version);
         log.info("基础路径: {}", basePath);
+        
+        // 只在第一次尝试时持久化初始状态
+        if (currentRetry == 0) {
+            persistTask(task);
+        }
 
         try {
             // 创建目录
@@ -60,7 +105,13 @@ public class FileService {
             String fileName = getFileNameFromUrl(fileUrl);
             Path targetPath = targetDir.resolve(fileName);
 
-            // 检查文件是否已存在
+            // 检查文件是否已存在，如果存在且是重试，则删除文件以确保重新下载
+            if (Files.exists(targetPath) && currentRetry > 0) {
+                log.info("检测到重试且文件已存在，删除文件以重新下载: {}", targetPath.toString());
+                Files.delete(targetPath);
+            }
+            
+            // 检查文件是否已存在（非重试情况）
             if (Files.exists(targetPath)) {
                 long fileSize = Files.size(targetPath);
                 log.info("文件已存在，跳过下载: {}", targetPath.toString());
@@ -70,8 +121,15 @@ public class FileService {
                 task.setStatus("SUCCESS");
                 task.setEndTime(LocalDateTime.now());
                 task.setSavedPath(targetPath.toString());
+                // 清空之前的错误信息
+                task.setErrorMessage(null);
                 
-                defaultPostDownloadTask(targetPath.toString());
+                boolean uploadedToCmc = defaultPostDownloadTask(targetPath.toString());
+                task.setUploadedToCmc(uploadedToCmc);
+                
+                // 持久化任务状态（成功时）
+                persistTask(task);
+                
                 return CompletableFuture.completedFuture(null);
             }
 
@@ -98,6 +156,11 @@ public class FileService {
                 while ((bytesRead = inputStream.read(buffer)) != -1) {
                     fos.write(buffer, 0, bytesRead);
                     totalBytesRead += bytesRead;
+
+                    // 模拟网络连接失败 - 添加在这里
+                    if (currentRetry < 2) {
+                        throw new IOException("模拟网络连接失败");
+                    }
                     
                     // 计算并打印下载进度
                     if (totalBytes > 0) {
@@ -122,9 +185,15 @@ public class FileService {
             task.setStatus("SUCCESS");
             task.setEndTime(LocalDateTime.now());
             task.setSavedPath(targetPath.toString());
+            // 清空之前的错误信息
+            task.setErrorMessage(null);
             
             // 执行下载完成后的任务
-            defaultPostDownloadTask(targetPath.toString());
+            boolean uploadedToCmc = defaultPostDownloadTask(targetPath.toString());
+            task.setUploadedToCmc(uploadedToCmc);
+            
+            // 持久化任务状态（成功时）
+            persistTask(task);
             
             // 返回完成的CompletableFuture
             return CompletableFuture.completedFuture(null);
@@ -135,25 +204,43 @@ public class FileService {
             task.setStatus("FAILED");
             task.setEndTime(LocalDateTime.now());
             task.setErrorMessage("无效的URL: " + e.getMessage());
+            
+            // 持久化任务状态（失败时）
+            persistTask(task);
+            
+            throw e; // 重新抛出以确保@Retryable能正确处理
         } catch (IOException e) {
-            log.error("文件下载或IO操作失败: {}", e.getMessage());
+            if (task.getRetryCount() >= 3) {
+                log.error("文件下载或IO操作失败，已达到最大重试次数: {}", e.getMessage());
+            } else {
+                log.warn("文件下载或IO操作失败，准备进行第{}次重试: {}", task.getRetryCount() + 1, e.getMessage());
+            }
             // 更新任务状态
             task.setStatus("FAILED");
             task.setEndTime(LocalDateTime.now());
             task.setErrorMessage("文件下载或IO操作失败: " + e.getMessage());
+            
+            // 持久化任务状态（失败时）
+            persistTask(task);
+            
+            throw e; // 重新抛出异常以触发重试
         }
-        
-        return CompletableFuture.completedFuture(null);
     }
 
     /**
      * 默认的下载完成后任务
      * @param filePath 下载文件的路径
+     * @return 是否成功上传到CMC
      */
-    private void defaultPostDownloadTask(String filePath) {
+    private boolean defaultPostDownloadTask(String filePath) {
         log.info("执行默认的下载完成任务，文件路径: {}", filePath);
         // 这里可以添加任何下载完成后的默认处理逻辑
+        
+        // 模拟上传到CMC的操作
+        boolean uploadedToCmc = true; // 假设上传总是成功
+        log.info("文件已上传到CMC: {}", uploadedToCmc);
         log.info("默认任务执行完毕");
+        return uploadedToCmc;
     }
 
     private String getFileNameFromUrl(String fileUrl) {
